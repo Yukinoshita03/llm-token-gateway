@@ -1,0 +1,8 @@
+{
+  "go.alternateTools": {
+    "gopls": "${env:HOME}/.local/share/feedsystem-go-tools/bin/gopls"
+  },
+  "go.toolsEnvVars": {
+    "GOPROXY": "https://goproxy.cn,direct"
+  }
+}

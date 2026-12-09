@@ -1,0 +1,42 @@
+# llm-token-gateway
+
+Multi-tenant LLM Streaming Proxy & Real-Time Token Metering Gateway built in Go (`Gin` + `GORM` + `MySQL 8.0` + `Redis 7`).
+
+## Core Scope (2 Core Tables, Zero CRUD Bloat)
+
+- **Data Plane (Day 2–4)**:
+  - Zero-buffer SSE streaming proxy over `net/http` (`http.Transport` pooling + `http.Flusher`) with local Mock SSE upstream
+  - Dual-dimension Redis Lua rate limiting (**RPM + TPM**)
+  - Atomic quota **pre-freeze -> stream end / client disconnect (`r.Context().Done()`) exact settlement**
+  - Bounded `channel` + async batch worker (`CreateInBatches` + `ON CONFLICT DO NOTHING`) for immutable `usage_ledger`
+  - Upstream `429/5xx` circuit breaker & automatic failover + `SIGTERM` graceful shutdown
+- **Control Plane (Day 1)**:
+  - Gin onion middleware chain (`RequestID`, `AccessLog`, `Recovery`)
+  - Minimal API key management (`/v1/admin/keys`, top-up, status toggle, ledger query) backed by GORM + MySQL connection pool tuning
+
+## Database Schema (2 Tables)
+
+See `migrations/001_init.sql`:
+1. `api_keys` — tenant key hash, balance in micro-units (`BIGINT`), `rpm_limit`, `tpm_limit`, `status`
+2. `usage_ledger` — immutable billing ledger with `UNIQUE(request_id)` idempotency key
+
+## Quick Start
+
+```bash
+# Option A: Docker Compose (MySQL 8.0 + Redis 7)
+docker compose up -d
+
+# Run unit tests with race detector
+go test -race ./...
+
+# Start gateway (uses MYSQL_DSN / GATEWAY_ADDR env vars)
+go run ./cmd/gateway
+```
+
+## Build Roadmap
+
+- [x] **Day 1**: 2-table schema, Docker Compose, Gin middleware chain + control plane, GORM pool & zero-value safe repo, graceful shutdown
+- [ ] **Day 2**: Local Mock SSE upstream + zero-buffer `net/http` streaming proxy + client disconnect token tracking
+- [ ] **Day 3**: Redis Lua dual-dimension RPM/TPM limiter + quota pre-freeze & exact settle/refund
+- [ ] **Day 4**: Bounded `channel` async ledger batch writer + upstream circuit breaker failover
+- [ ] **Day 5**: Concurrency `-race` stress tests, benchmark (QPS / TTFT overhead), and `pprof` profiling
