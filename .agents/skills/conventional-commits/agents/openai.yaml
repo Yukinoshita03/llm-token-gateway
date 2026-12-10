@@ -1,0 +1,4 @@
+interface:
+  display_name: "Conventional Commits"
+  short_description: "生成、重写并严格校验约定式提交 v1.0.0 消息"
+  default_prompt: "使用 $conventional-commits 根据暂存变更生成并校验一条提交消息。"

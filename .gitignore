@@ -15,3 +15,7 @@ coverage.txt
 
 # IDE
 .idea/
+
+# Python cache (for vendored skill scripts)
+__pycache__/
+*.pyc
