@@ -26,3 +26,17 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  gateway:
+    build: .
+    container_name: llm-gateway-app
+    environment:
+      GATEWAY_ADDR: ":8080"
+      MYSQL_DSN: "root:root@tcp(mysql:3306)/llm_gateway?charset=utf8mb4&parseTime=True&loc=Local"
+    ports:
+      - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

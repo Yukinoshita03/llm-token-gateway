@@ -1,0 +1,5 @@
+.git
+.vscode
+.agents
+*.md
+docker-compose.yml
