@@ -3,10 +3,12 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -31,15 +33,17 @@ func NewSSEProxy(upstreamURL string) *SSEProxy {
 	tr.ResponseHeaderTimeout = 30 * time.Second // 上游最多 30s 必须吐回首个响应头
 
 	return &SSEProxy{
-		upstreamURL: upstreamURL,
+		upstreamURL: strings.TrimSpace(upstreamURL),
 		client: &http.Client{
 			Transport: tr,
+			Timeout:   0, // 流式对话不能设总超时，由 ResponseHeaderTimeout + Request.Context 控制
 		},
 	}
 }
+
 func (p *SSEProxy) ProxyStream(c *gin.Context, req *ChatCompletionRequest, rawBody []byte) (*StreamResult, error) {
 	start := time.Now()
-	upReq, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, p.upstreamURL, bytes.NewBuffer(rawBody))
+	upReq, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, p.upstreamURL, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
@@ -65,7 +69,7 @@ func (p *SSEProxy) ProxyStream(c *gin.Context, req *ChatCompletionRequest, rawBo
 	}
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
-		return nil, fmt.Errorf("straming unsupported")
+		return nil, fmt.Errorf("streaming unsupported")
 	}
 	c.Header("Content-Type", "text/event-stream; charset=utf-8")
 	c.Header("Cache-Control", "no-cache")
@@ -77,27 +81,69 @@ func (p *SSEProxy) ProxyStream(c *gin.Context, req *ChatCompletionRequest, rawBo
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024) // 扩容到 1MB，防止长 chunk 触发 ErrTooLong
 
+	res := &StreamResult{Model: req.Model}
+	var generated strings.Builder
+	var gotFirstChunk, gotUsage bool
+	var writeErr error
+
 	for scanner.Scan() {
 		line := scanner.Bytes()
 
-		// 这里先做第4步留空位：后续在这里解析 data: {...} 统计 Token 和 TTFT
-
-		if _, err := c.Writer.Write(line); err != nil {
+		// ① 先零缓冲推给客户端（不让 JSON 解析拖慢首字延迟）
+		if _, writeErr = c.Writer.Write(line); writeErr != nil {
 			break // 客户端写入失败（多半已断连），退出转发循环
 		}
-		if _, err := c.Writer.Write([]byte("\n")); err != nil {
+		if _, writeErr = c.Writer.Write([]byte("\n")); writeErr != nil {
 			break
 		}
 		flusher.Flush()
+
+		// ② 再拆 data: {...} 行，统计 TTFT、输出文本和官方 Usage
+		if bytes.HasPrefix(line, []byte("data:")) {
+			payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+			if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+				continue
+			}
+			if !gotFirstChunk {
+				gotFirstChunk = true
+				res.TTFT = time.Since(start)
+			}
+
+			var chunk ChatCompletionChunk
+			if err := json.Unmarshal(payload, &chunk); err == nil {
+				if res.Model == "" && chunk.Model != "" {
+					res.Model = chunk.Model
+				}
+				if chunk.Usage != nil {
+					res.PromptTokens = chunk.Usage.PromptTokens
+					res.CompletionTokens = chunk.Usage.CompletionTokens
+					gotUsage = true
+				} else if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
+					generated.WriteString(chunk.Choices[0].Delta.Content)
+				}
+			}
+		}
 	}
 
-	// 如果是上游读取异常（且不是客户端主动断连导致的），把错误返回出去
-	if err := scanner.Err(); err != nil && c.Request.Context().Err() == nil {
+	if writeErr != nil || c.Request.Context().Err() != nil {
+		res.Disconnected = true
+	}
+
+	// 只有“既不是客户断连、上游读取又真报错了”才返回 error
+	if err := scanner.Err(); err != nil && !res.Disconnected {
 		return nil, fmt.Errorf("read upstream stream: %w", err)
 	}
 
-	return &StreamResult{
-		Model:    req.Model,
-		Duration: time.Since(start),
-	}, nil
+	// ③ 如果没收到上游最后的 usage（比如半路断连了），用 EstimateTokens 兜底算账
+	if !gotUsage {
+		for _, m := range req.Messages {
+			res.PromptTokens += EstimateTokens(m.Content)
+		}
+		if generated.Len() > 0 {
+			res.CompletionTokens = EstimateTokens(generated.String())
+		}
+	}
+	res.Duration = time.Since(start)
+
+	return res, nil
 }
