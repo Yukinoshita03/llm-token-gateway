@@ -13,6 +13,7 @@ import (
 
 	"github.com/Yukinoshita03/llm-token-gateway/internal/handler"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/middleware"
+	"github.com/Yukinoshita03/llm-token-gateway/internal/proxy"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/store"
 	"github.com/gin-gonic/gin"
 )
@@ -26,6 +27,7 @@ func getenv(key string, fallback string) string {
 func main() {
 	dsn := getenv("MYSQL_DSN", "root:root@tcp(127.0.0.1:3306)/llm_gateway?charset=utf8mb4&parseTime=True&loc=Local")
 	addr := getenv("GATEWAY_ADDR", ":8080")
+	upstreamURL := getenv("UPSTREAM_URL", "http://127.0.0.1:9000/v1/chat/completions")
 	db, err := store.OpenMysql(context.Background(), dsn)
 	if err != nil {
 		slog.Error("open mysql failed", "err", err)
@@ -39,6 +41,8 @@ func main() {
 	defer sqlDB.Close()
 	repo := store.NewApiKeyRepository(db)
 	adminHandler := handler.NewAdminHandler(repo)
+	sseProxy := proxy.NewSSEProxy(upstreamURL)
+	chatHandler := handler.NewChatHandler(sseProxy)
 
 	engine := gin.New()
 	engine.Use(middleware.RequestID(), middleware.AccessLog(), middleware.Recovery())
@@ -50,6 +54,8 @@ func main() {
 	admin.POST("/keys/:id/topup", adminHandler.TopUp)
 	admin.PATCH("/keys/:id/status", adminHandler.UpdateStatus)
 	admin.GET("/keys/:id/ledger", adminHandler.ListLedger)
+
+	engine.POST("/v1/chat/completions", chatHandler.ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,
