@@ -32,6 +32,7 @@ services:
     container_name: llm-gateway-app
     environment:
       GATEWAY_ADDR: ":8080"
+      REDIS_ADDR: "redis:6379"
       MYSQL_DSN: "root:root@tcp(mysql:3306)/llm_gateway?charset=utf8mb4&parseTime=True&loc=Local"
     ports:
       - "8080:8080"

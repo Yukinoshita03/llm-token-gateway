@@ -14,6 +14,7 @@ import (
 	"github.com/Yukinoshita03/llm-token-gateway/internal/handler"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/middleware"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/proxy"
+	"github.com/Yukinoshita03/llm-token-gateway/internal/quota"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/store"
 	"github.com/gin-gonic/gin"
 )
@@ -42,7 +43,15 @@ func main() {
 	repo := store.NewApiKeyRepository(db)
 	adminHandler := handler.NewAdminHandler(repo)
 	sseProxy := proxy.NewSSEProxy(upstreamURL)
-	chatHandler := handler.NewChatHandler(sseProxy)
+	redisAddr := getenv("REDIS_ADDR", "127.0.0.1:6379")
+	rdb, err := store.OpenRedis(context.Background(), redisAddr)
+	if err != nil {
+		slog.Error("open redis failed", "err", err)
+		os.Exit(1)
+	}
+	defer rdb.Close()
+	limiter := quota.NewRateLimiter(rdb)
+	chatHandler := handler.NewChatHandler(sseProxy, limiter)
 
 	engine := gin.New()
 	engine.Use(middleware.RequestID(), middleware.AccessLog(), middleware.Recovery())

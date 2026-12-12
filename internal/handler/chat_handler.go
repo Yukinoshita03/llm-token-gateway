@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -18,12 +19,17 @@ const (
 	maxAllowedTokens    = 4096
 )
 
+type RateLimiter interface {
+	Allow(ctx context.Context, keyID int64, rpmLimit, tpmLimit, estimatedTokens int) (bool, error)
+}
+
 type ChatHandler struct {
+	limiter  RateLimiter
 	sseProxy *proxy.SSEProxy
 }
 
-func NewChatHandler(sseProxy *proxy.SSEProxy) *ChatHandler {
-	return &ChatHandler{sseProxy: sseProxy}
+func NewChatHandler(sseProxy *proxy.SSEProxy, limiter RateLimiter) *ChatHandler {
+	return &ChatHandler{sseProxy: sseProxy, limiter: limiter}
 }
 
 func (h *ChatHandler) ChatCompletions(c *gin.Context) {
@@ -63,6 +69,24 @@ func (h *ChatHandler) ChatCompletions(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode upstream request"})
 			return
 		}
+	}
+
+	key, ok := middleware.GetAPIKey(c)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "missing authenticated API key"})
+		return
+	}
+
+	estimatedTokens := proxy.EstimateRequestTokens(&req)
+	allowed, err := h.limiter.Allow(c.Request.Context(), key.Id, key.RpmLimit, key.TpmLimit, estimatedTokens)
+	if err != nil {
+		slog.Error("rate_limit_failed", "request_id", middleware.GetRequestID(c), "err", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "rate limiter unavailable"})
+		return
+	}
+	if !allowed {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "rate limit exceeded"})
+		return
 	}
 
 	res, err := h.sseProxy.ProxyStream(c, &req, rawBody)

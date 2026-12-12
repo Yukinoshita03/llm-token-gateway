@@ -1,6 +1,7 @@
 package handler_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,12 +11,42 @@ import (
 
 	"github.com/Yukinoshita03/llm-token-gateway/internal/handler"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/middleware"
+	"github.com/Yukinoshita03/llm-token-gateway/internal/model"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/proxy"
 	"github.com/gin-gonic/gin"
 )
 
+type allowAllLimiter struct{}
+
+func (allowAllLimiter) Allow(context.Context, int64, int, int, int) (bool, error) {
+	return true, nil
+}
+
+func withTestAPIKey(c *gin.Context) {
+	c.Set(middleware.APIKeyContextKey, &model.ApiKeys{Id: 1, Status: 1, RpmLimit: 60, TpmLimit: 60000})
+	c.Next()
+}
+
 func init() {
 	gin.SetMode(gin.TestMode)
+}
+
+func TestChatHandler_MissingAPIKey(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request without an authenticated API key reached upstream")
+	}))
+	defer upstream.Close()
+
+	router := gin.New()
+	h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{})
+	router.POST("/v1/chat/completions", h.ChatCompletions)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestChatHandler_ValidationAndStreaming(t *testing.T) {
@@ -35,8 +66,8 @@ func TestChatHandler_ValidationAndStreaming(t *testing.T) {
 
 	r := gin.New()
 	r.Use(middleware.RequestID(), middleware.Recovery())
-	chatHandler := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL))
-	r.POST("/v1/chat/completions", chatHandler.ChatCompletions)
+	chatHandler := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{})
+	r.POST("/v1/chat/completions", withTestAPIKey, chatHandler.ChatCompletions)
 
 	// 1. Invalid JSON -> 400
 	rec := httptest.NewRecorder()
@@ -106,7 +137,7 @@ func TestChatHandler_MaxTokens(t *testing.T) {
 			}))
 			defer upstream.Close()
 			router := gin.New()
-			router.POST("/v1/chat/completions", handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL)).ChatCompletions)
+			router.POST("/v1/chat/completions", withTestAPIKey, handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}).ChatCompletions)
 			body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"temperature":0.75` + tc.field + "}"
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
