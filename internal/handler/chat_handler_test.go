@@ -73,3 +73,50 @@ func TestChatHandler_ValidationAndStreaming(t *testing.T) {
 		t.Fatalf("expected SSE stream ending with [DONE], got %s", rec.Body.String())
 	}
 }
+
+func TestChatHandler_MaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		want        int
+	}{
+		{"missing", "", 1024},
+		{"zero", `,"max_tokens":0`, 1024},
+		{"minimum", `,"max_tokens":1`, 1},
+		{"maximum", `,"max_tokens":4096`, 4096},
+		{"negative", `,"max_tokens":-1`, 0},
+		{"over_limit", `,"max_tokens":4097`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.want == 0 {
+					t.Error("invalid request reached upstream")
+				}
+				var body struct {
+					MaxTokens   int     `json:"max_tokens"`
+					Temperature float64 `json:"temperature"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if body.MaxTokens != tc.want || body.Temperature != 0.75 {
+					t.Errorf("upstream received %+v, want max_tokens=%d and temperature=0.75", body, tc.want)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer upstream.Close()
+			router := gin.New()
+			router.POST("/v1/chat/completions", handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL)).ChatCompletions)
+			body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"temperature":0.75` + tc.field + "}"
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+			if tc.want == 0 {
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("want 400, got %d", rec.Code)
+				}
+			} else if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "data: [DONE]") {
+				t.Errorf("unexpected stream: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

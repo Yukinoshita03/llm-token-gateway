@@ -60,3 +60,15 @@ func EstimateTokens(text string) int {
 	}
 	return n
 }
+func EstimateRequestTokens(req *ChatCompletionRequest) int {
+	total := 0
+	// 1. 遍历 req.Messages
+	for _, e := range req.Messages {
+		total += EstimateTokens(e.Content)
+	}
+	// 2. 调用 EstimateTokens() 累加每条消息的 Content
+
+	// 3. 加上 req.MaxTokens
+	total += req.MaxTokens
+	return total
+}
