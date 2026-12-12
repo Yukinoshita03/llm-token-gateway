@@ -55,7 +55,7 @@ func main() {
 	admin.PATCH("/keys/:id/status", adminHandler.UpdateStatus)
 	admin.GET("/keys/:id/ledger", adminHandler.ListLedger)
 
-	engine.POST("/v1/chat/completions", chatHandler.ChatCompletions)
+	engine.POST("/v1/chat/completions", middleware.APIKeyAuth(repo), chatHandler.ChatCompletions)
 
 	srv := &http.Server{
 		Addr:              addr,
