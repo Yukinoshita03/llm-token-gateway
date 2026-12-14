@@ -1,5 +1,3 @@
--- KEYS[1] 是当前分钟的 RPM 键，KEYS[2] 是同一窗口的 TPM 键。
--- TODO: 读取两个计数器，键不存在时按 0 处理。
 local usedRPM = tonumber(redis.call("GET",KEYS[1]) or "0")
 local usedTPM = tonumber(redis.call("GET",KEYS[2]) or "0")
 

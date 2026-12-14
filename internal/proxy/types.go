@@ -54,7 +54,7 @@ func EstimateTokens(text string) int {
 	if text == "" {
 		return 0
 	}
-	n := len([]rune(text)) / 4 // 转 []rune 按字符数算，防中文 UTF-8 多算 3 倍
+	n := len([]rune(text)) / 4
 	if n < 1 {
 		return 1
 	}
@@ -62,13 +62,9 @@ func EstimateTokens(text string) int {
 }
 func EstimateRequestTokens(req *ChatCompletionRequest) int {
 	total := 0
-	// 1. 遍历 req.Messages
 	for _, e := range req.Messages {
 		total += EstimateTokens(e.Content)
 	}
-	// 2. 调用 EstimateTokens() 累加每条消息的 Content
-
-	// 3. 加上 req.MaxTokens
 	total += req.MaxTokens
 	return total
 }

@@ -24,9 +24,7 @@ func NewRateLimiter(client *redis.Client) *RateLimiter {
 	}
 }
 
-// buildRateLimitKeys 返回同一 API Key 在当前自然分钟的两个计数器键。
 func buildRateLimitKeys(keyID int64, now time.Time) (rpmKey, tpmKey string) {
-	// TODO: 计算分钟窗口编号，分别拼接 RPM 和 TPM 的键名。
 	window := now.Unix() / 60
 	rpmKey = fmt.Sprintf("rate:{%d}:rpm:%d", keyID, window)
 	tpmKey = fmt.Sprintf("rate:{%d}:tpm:%d", keyID, window)
