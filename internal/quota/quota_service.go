@@ -11,7 +11,13 @@ import (
 //go:embed pre_freeze.lua
 var preFreezeLua string
 
-var preFreezeScript = redis.NewScript(preFreezeLua)
+//go:embed settle.lua
+var settleLua string
+
+var (
+	preFreezeScript = redis.NewScript(preFreezeLua)
+	settleScript    = redis.NewScript(settleLua)
+)
 
 type QuotaService struct {
 	rdb *redis.Client
@@ -45,4 +51,23 @@ func (s *QuotaService) PreFreeze(ctx context.Context, keyID, initialMicro, estim
 	default:
 		return false, fmt.Errorf("unexpected pre-freeze result: %d", result)
 	}
+}
+
+// Settle 按实际费用对预冻结金额多退少补：
+// actualMicro < frozenMicro 时退还差额；actualMicro > frozenMicro 时补扣差额（允许扣成负数）。
+func (s *QuotaService) Settle(ctx context.Context, keyID, frozenMicro, actualMicro int64) error {
+	if keyID <= 0 || frozenMicro <= 0 || actualMicro < 0 {
+		return fmt.Errorf("invalid key ID, frozen amount or actual amount")
+	}
+
+	delta := frozenMicro - actualMicro
+	if delta == 0 {
+		return nil
+	}
+
+	keys := []string{balanceKey(keyID)}
+	if err := settleScript.Run(ctx, s.rdb, keys, delta).Err(); err != nil {
+		return fmt.Errorf("settle quota: %w", err)
+	}
+	return nil
 }

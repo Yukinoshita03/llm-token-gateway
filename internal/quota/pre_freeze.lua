@@ -5,6 +5,11 @@ local amount = ARGV[2]
 redis.call("SET", key, ARGV[1], "NX")
 local balance = redis.call("GET", key)
 
+-- 允许结算补扣产生负余额；负余额视为额度不足，直接拒绝本次预冻结。
+if string.match(balance, "^%-[1-9][0-9]*$") then
+    return 0
+end
+
 -- 拒绝损坏的余额，避免把异常当成额度不足。
 if balance ~= "0" and not string.match(balance, "^[1-9][0-9]*$") then
     return redis.error_reply("invalid quota balance")
