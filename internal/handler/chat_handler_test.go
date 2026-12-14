@@ -39,7 +39,7 @@ func TestChatHandler_MissingAPIKey(t *testing.T) {
 	defer upstream.Close()
 
 	router := gin.New()
-	h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{})
+	h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{}, nil)
 	router.POST("/v1/chat/completions", h.ChatCompletions)
 
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
@@ -67,7 +67,7 @@ func TestChatHandler_ValidationAndStreaming(t *testing.T) {
 
 	r := gin.New()
 	r.Use(middleware.RequestID(), middleware.Recovery())
-	chatHandler := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{})
+	chatHandler := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{}, nil)
 	r.POST("/v1/chat/completions", withTestAPIKey, chatHandler.ChatCompletions)
 
 	// 1. Invalid JSON -> 400
@@ -138,7 +138,7 @@ func TestChatHandler_MaxTokens(t *testing.T) {
 			}))
 			defer upstream.Close()
 			router := gin.New()
-			router.POST("/v1/chat/completions", withTestAPIKey, handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{}).ChatCompletions)
+			router.POST("/v1/chat/completions", withTestAPIKey, handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{}, nil).ChatCompletions)
 			body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"temperature":0.75` + tc.field + "}"
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))

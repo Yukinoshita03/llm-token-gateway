@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Yukinoshita03/llm-token-gateway/internal/middleware"
+	"github.com/Yukinoshita03/llm-token-gateway/internal/model"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/proxy"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/quota"
 	"github.com/gin-gonic/gin"
@@ -31,19 +32,31 @@ type QuotaManager interface {
 	Settle(ctx context.Context, keyID, frozenMicro, actualMicro int64) error
 }
 
+type LedgerRecorder interface {
+	Enqueue(entry model.UsageLedger) bool
+}
+
 type ChatHandler struct {
 	limiter  RateLimiter
 	quota    QuotaManager
 	pricing  quota.Pricing
+	ledger   LedgerRecorder
 	sseProxy *proxy.SSEProxy
 }
 
-func NewChatHandler(sseProxy *proxy.SSEProxy, limiter RateLimiter, quotaManager QuotaManager, pricing quota.Pricing) *ChatHandler {
+func NewChatHandler(
+	sseProxy *proxy.SSEProxy,
+	limiter RateLimiter,
+	quotaManager QuotaManager,
+	pricing quota.Pricing,
+	ledgerRecorder LedgerRecorder,
+) *ChatHandler {
 	return &ChatHandler{
 		sseProxy: sseProxy,
 		limiter:  limiter,
 		quota:    quotaManager,
 		pricing:  pricing,
+		ledger:   ledgerRecorder,
 	}
 }
 
@@ -159,6 +172,22 @@ func (h *ChatHandler) ChatCompletions(c *gin.Context) {
 
 	actualMicro := h.pricing.CostMicro(res.PromptTokens, res.CompletionTokens)
 	settle(actualMicro)
+
+	if h.ledger != nil {
+		reqID := middleware.GetRequestID(c)
+		if reqID == "" {
+			slog.Warn("ledger_skipped_missing_request_id", "key_id", key.Id)
+		} else {
+			h.ledger.Enqueue(model.UsageLedger{
+				RequestId:        reqID,
+				ApiKeyId:         key.Id,
+				Model:            res.Model,
+				PromptTokens:     res.PromptTokens,
+				CompletionTokens: res.CompletionTokens,
+				CostMicro:        actualMicro,
+			})
+		}
+	}
 
 	slog.Info("chat_completion_stream",
 		"request_id", middleware.GetRequestID(c),

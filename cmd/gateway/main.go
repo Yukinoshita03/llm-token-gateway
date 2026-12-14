@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Yukinoshita03/llm-token-gateway/internal/handler"
+	"github.com/Yukinoshita03/llm-token-gateway/internal/ledger"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/middleware"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/proxy"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/quota"
@@ -56,7 +57,8 @@ func main() {
 		PromptMicroPerToken:     2,
 		CompletionMicroPerToken: 5,
 	}
-	chatHandler := handler.NewChatHandler(sseProxy, limiter, quotaSvc, pricing)
+	ledgerWorker := ledger.NewWorker(repo, ledger.Config{})
+	chatHandler := handler.NewChatHandler(sseProxy, limiter, quotaSvc, pricing, ledgerWorker)
 
 	engine := gin.New()
 	engine.Use(middleware.RequestID(), middleware.AccessLog(), middleware.Recovery())
@@ -92,5 +94,9 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("graceful shutdown failed", "err", err)
+	}
+	// 等所有 HTTP 请求收尾后，再刷空异步账本队列，最后才由 defer 关闭 MySQL。
+	if err := ledgerWorker.Close(shutdownCtx); err != nil {
+		slog.Error("ledger worker shutdown failed", "err", err)
 	}
 }

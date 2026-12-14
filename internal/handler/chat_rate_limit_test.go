@@ -52,7 +52,7 @@ func TestChatRateLimit(t *testing.T) {
 				return false, tc.err
 			})
 			router := gin.New()
-			router.POST(chatPath, withTestAPIKey, handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), limiter, nil, quota.Pricing{}).ChatCompletions)
+			router.POST(chatPath, withTestAPIKey, handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), limiter, nil, quota.Pricing{}, nil).ChatCompletions)
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, chatPath, strings.NewReader(chatBody)))
 			if calls != 1 || rec.Code != tc.status || strings.Contains(rec.Body.String(), "private Redis error") {
@@ -74,7 +74,7 @@ func TestChatRateLimitRedis(t *testing.T) {
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer upstream.Close()
-	h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), quota.NewRateLimiter(client), nil, quota.Pricing{})
+	h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), quota.NewRateLimiter(client), nil, quota.Pricing{}, nil)
 	for _, tc := range []struct {
 		name           string
 		rpm, tpm, want int

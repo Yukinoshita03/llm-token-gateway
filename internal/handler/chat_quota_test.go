@@ -33,6 +33,15 @@ func (s *stubQuotaManager) Settle(ctx context.Context, keyID, frozenMicro, actua
 	return s.settleFn(ctx, keyID, frozenMicro, actualMicro)
 }
 
+type stubLedgerRecorder struct {
+	entries []model.UsageLedger
+}
+
+func (s *stubLedgerRecorder) Enqueue(entry model.UsageLedger) bool {
+	s.entries = append(s.entries, entry)
+	return true
+}
+
 func withBalanceAPIKey(balanceMicro int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Set(middleware.APIKeyContextKey, &model.ApiKeys{
@@ -78,7 +87,7 @@ func TestChatQuota_PreFreezeBlockedAndUnavailable(t *testing.T) {
 			}
 
 			router := gin.New()
-			h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing)
+			h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing, nil)
 			router.POST(chatPath, withBalanceAPIKey(1000), h.ChatCompletions)
 
 			rec := httptest.NewRecorder()
@@ -112,18 +121,29 @@ func TestChatQuota_SettleExactAndUpstreamError(t *testing.T) {
 			},
 		}
 
+		ledgerRec := &stubLedgerRecorder{}
 		router := gin.New()
-		h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing)
+		router.Use(middleware.RequestID())
+		h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing, ledgerRec)
 		router.POST(chatPath, withBalanceAPIKey(10000), h.ChatCompletions)
 
+		req := httptest.NewRequest(http.MethodPost, chatPath, strings.NewReader(chatBody))
+		req.Header.Set(middleware.RequestIDHeader, "req-normal-1")
 		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, chatPath, strings.NewReader(chatBody)))
+		router.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("want 200, got %d: %s", rec.Code, rec.Body.String())
 		}
 		// frozen: 1*2 + 1024*5 = 5122; actual: 10*2 + 20*5 = 120
 		if gotKey != 42 || gotFrozen != 5122 || gotActual != 120 {
 			t.Fatalf("settle got (%d, %d, %d), want (42, 5122, 120)", gotKey, gotFrozen, gotActual)
+		}
+		if len(ledgerRec.entries) != 1 {
+			t.Fatalf("ledger entries=%d, want 1", len(ledgerRec.entries))
+		}
+		e := ledgerRec.entries[0]
+		if e.RequestId != "req-normal-1" || e.ApiKeyId != 42 || e.Model != "m" || e.PromptTokens != 10 || e.CompletionTokens != 20 || e.CostMicro != 120 {
+			t.Fatalf("unexpected ledger entry: %+v", e)
 		}
 	})
 
@@ -146,8 +166,10 @@ func TestChatQuota_SettleExactAndUpstreamError(t *testing.T) {
 			},
 		}
 
+		ledgerRec := &stubLedgerRecorder{}
 		router := gin.New()
-		h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing)
+		router.Use(middleware.RequestID())
+		h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing, ledgerRec)
 		router.POST(chatPath, withBalanceAPIKey(10000), h.ChatCompletions)
 
 		rec := httptest.NewRecorder()
@@ -155,8 +177,8 @@ func TestChatQuota_SettleExactAndUpstreamError(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("want 500, got %d", rec.Code)
 		}
-		if !settled || gotFrozen != 5122 || gotActual != 0 {
-			t.Fatalf("settled=%t frozen=%d actual=%d, want true, 5122, 0", settled, gotFrozen, gotActual)
+		if !settled || gotFrozen != 5122 || gotActual != 0 || len(ledgerRec.entries) != 0 {
+			t.Fatalf("settled=%t frozen=%d actual=%d ledger=%d, want true, 5122, 0, 0", settled, gotFrozen, gotActual, len(ledgerRec.entries))
 		}
 	})
 
@@ -187,17 +209,23 @@ func TestChatQuota_SettleExactAndUpstreamError(t *testing.T) {
 			},
 		}
 
+		ledgerRec := &stubLedgerRecorder{}
 		router := gin.New()
-		h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing)
+		router.Use(middleware.RequestID())
+		h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, qm, pricing, ledgerRec)
 		router.POST(chatPath, withBalanceAPIKey(10000), h.ChatCompletions)
 
 		req := httptest.NewRequest(http.MethodPost, chatPath, strings.NewReader(chatBody)).WithContext(reqCtx)
+		req.Header.Set(middleware.RequestIDHeader, "req-disc-1")
 		rec := &cancelAfterWriteRecorder{ResponseRecorder: httptest.NewRecorder(), needle: "abcdefgh", cancel: cancelReq}
 		router.ServeHTTP(rec, req)
 
 		// "hi" -> 1 prompt token; "abcdefgh" -> 8/4 = 2 completion tokens -> 1*2 + 2*5 = 12
 		if !settled || settleCtxErr != nil || gotActual != 12 {
 			t.Fatalf("settled=%t settleCtxErr=%v actual=%d, want true, nil, 12", settled, settleCtxErr, gotActual)
+		}
+		if len(ledgerRec.entries) != 1 || ledgerRec.entries[0].RequestId != "req-disc-1" || ledgerRec.entries[0].CostMicro != 12 {
+			t.Fatalf("unexpected disconnect ledger entries: %+v", ledgerRec.entries)
 		}
 	})
 }
