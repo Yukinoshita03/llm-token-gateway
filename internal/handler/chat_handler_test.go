@@ -13,6 +13,7 @@ import (
 	"github.com/Yukinoshita03/llm-token-gateway/internal/middleware"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/model"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/proxy"
+	"github.com/Yukinoshita03/llm-token-gateway/internal/quota"
 	"github.com/gin-gonic/gin"
 )
 
@@ -38,7 +39,7 @@ func TestChatHandler_MissingAPIKey(t *testing.T) {
 	defer upstream.Close()
 
 	router := gin.New()
-	h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{})
+	h := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{})
 	router.POST("/v1/chat/completions", h.ChatCompletions)
 
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
@@ -66,7 +67,7 @@ func TestChatHandler_ValidationAndStreaming(t *testing.T) {
 
 	r := gin.New()
 	r.Use(middleware.RequestID(), middleware.Recovery())
-	chatHandler := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{})
+	chatHandler := handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{})
 	r.POST("/v1/chat/completions", withTestAPIKey, chatHandler.ChatCompletions)
 
 	// 1. Invalid JSON -> 400
@@ -137,7 +138,7 @@ func TestChatHandler_MaxTokens(t *testing.T) {
 			}))
 			defer upstream.Close()
 			router := gin.New()
-			router.POST("/v1/chat/completions", withTestAPIKey, handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}).ChatCompletions)
+			router.POST("/v1/chat/completions", withTestAPIKey, handler.NewChatHandler(proxy.NewSSEProxy(upstream.URL), allowAllLimiter{}, nil, quota.Pricing{}).ChatCompletions)
 			body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"temperature":0.75` + tc.field + "}"
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))

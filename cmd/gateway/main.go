@@ -51,7 +51,12 @@ func main() {
 	}
 	defer rdb.Close()
 	limiter := quota.NewRateLimiter(rdb)
-	chatHandler := handler.NewChatHandler(sseProxy, limiter)
+	quotaSvc := quota.NewQuotaService(rdb)
+	pricing := quota.Pricing{
+		PromptMicroPerToken:     2,
+		CompletionMicroPerToken: 5,
+	}
+	chatHandler := handler.NewChatHandler(sseProxy, limiter, quotaSvc, pricing)
 
 	engine := gin.New()
 	engine.Use(middleware.RequestID(), middleware.AccessLog(), middleware.Recovery())
