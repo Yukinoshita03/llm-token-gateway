@@ -36,7 +36,7 @@ go run ./cmd/gateway
 ## Build Roadmap
 
 - [x] **Day 1**: 2-table schema, Docker Compose, Gin middleware chain + control plane, GORM pool & zero-value safe repo, graceful shutdown
-- [ ] **Day 2**: Local Mock SSE upstream + zero-buffer `net/http` streaming proxy + client disconnect token tracking
-- [ ] **Day 3**: Redis Lua dual-dimension RPM/TPM limiter + quota pre-freeze & exact settle/refund
+- [x] **Day 2**: Local Mock SSE upstream + zero-buffer `net/http` streaming proxy + client disconnect token tracking
+- [x] **Day 3**: Redis Lua dual-dimension RPM/TPM limiter + quota pre-freeze & exact settle/refund
 - [ ] **Day 4**: Bounded `channel` async ledger batch writer + upstream circuit breaker failover
 - [ ] **Day 5**: Concurrency `-race` stress tests, benchmark (QPS / TTFT overhead), and `pprof` profiling
