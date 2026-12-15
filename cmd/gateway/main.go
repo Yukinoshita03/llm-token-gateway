@@ -5,12 +5,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Yukinoshita03/llm-token-gateway/internal/breaker"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/handler"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/ledger"
 	"github.com/Yukinoshita03/llm-token-gateway/internal/middleware"
@@ -30,6 +32,16 @@ func main() {
 	dsn := getenv("MYSQL_DSN", "root:root@tcp(127.0.0.1:3306)/llm_gateway?charset=utf8mb4&parseTime=True&loc=Local")
 	addr := getenv("GATEWAY_ADDR", ":8080")
 	upstreamURL := getenv("UPSTREAM_URL", "http://127.0.0.1:9000/v1/chat/completions")
+	upstreamURLsRaw := getenv("UPSTREAM_URLS", upstreamURL)
+	upstreamURLs := strings.Split(upstreamURLsRaw, ",")
+	if pprofAddr := getenv("PPROF_ADDR", ""); pprofAddr != "" {
+		go func() {
+			slog.Info("pprof listening", "addr", pprofAddr)
+			if err := http.ListenAndServe(pprofAddr, nil); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Warn("pprof server failed", "err", err)
+			}
+		}()
+	}
 	db, err := store.OpenMysql(context.Background(), dsn)
 	if err != nil {
 		slog.Error("open mysql failed", "err", err)
@@ -43,7 +55,12 @@ func main() {
 	defer sqlDB.Close()
 	repo := store.NewApiKeyRepository(db)
 	adminHandler := handler.NewAdminHandler(repo)
-	sseProxy := proxy.NewSSEProxy(upstreamURL)
+	cb := breaker.New(breaker.Config{
+		FailureThreshold:  3,
+		Cooldown:          15 * time.Second,
+		HalfOpenMaxProbes: 1,
+	})
+	sseProxy := proxy.NewFailoverSSEProxy(upstreamURLs, cb)
 	redisAddr := getenv("REDIS_ADDR", "127.0.0.1:6379")
 	rdb, err := store.OpenRedis(context.Background(), redisAddr)
 	if err != nil {

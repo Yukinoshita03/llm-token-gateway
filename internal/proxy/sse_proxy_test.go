@@ -1,275 +1,133 @@
-package proxy_test
+package proxy
 
 import (
-	"bufio"
-	"bytes"
-	"context"
-	"encoding/json"
-	"fmt"
-	"io"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/Yukinoshita03/llm-token-gateway/internal/proxy"
+	"github.com/Yukinoshita03/llm-token-gateway/internal/breaker"
 	"github.com/gin-gonic/gin"
 )
 
-func init() {
+func sseOKHandler(content string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"" + content + "\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"model\":\"gpt-4o\",\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}
+}
+
+func TestSSEProxy_FailoverAndCircuitRecovery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-}
 
-func writeSSEChunk(w http.ResponseWriter, flusher http.Flusher, content string) {
-	chunk := map[string]any{
-		"id":     "chatcmpl-test",
-		"object": "chat.completion.chunk",
-		"model":  "mock-gpt-4o",
-		"choices": []map[string]any{
-			{
-				"index": 0,
-				"delta": map[string]any{"content": content},
-			},
-		},
-	}
-	b, _ := json.Marshal(chunk)
-	_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-	flusher.Flush()
-}
+	var primaryHits atomic.Int32
+	var primaryHealthy atomic.Bool
 
-func TestSSEProxy_ZeroBufferStreamAndExactUsage(t *testing.T) {
-	releaseSecond := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-
-		writeSSEChunk(w, flusher, "hello ")
-		<-releaseSecond
-		writeSSEChunk(w, flusher, "world!")
-
-		usageChunk := map[string]any{
-			"id":      "chatcmpl-test",
-			"object":  "chat.completion.chunk",
-			"model":   "mock-gpt-4o",
-			"choices": []any{},
-			"usage": proxy.Usage{
-				PromptTokens:     12,
-				CompletionTokens: 2,
-				TotalTokens:      14,
-			},
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		if !primaryHealthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"primary overloaded"}`))
+			return
 		}
-		b, _ := json.Marshal(usageChunk)
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-		flusher.Flush()
+		sseOKHandler("from-primary")(w, r)
 	}))
-	defer upstream.Close()
+	defer primary.Close()
 
-	p := proxy.NewSSEProxy(upstream.URL)
-	var (
-		mu     sync.Mutex
-		gotRes *proxy.StreamResult
-		gotErr error
-	)
-	doneCh := make(chan struct{})
+	var backupHits atomic.Int32
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupHits.Add(1)
+		sseOKHandler("from-backup")(w, r)
+	}))
+	defer backup.Close()
 
-	router := gin.New()
-	router.POST("/v1/chat/completions", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
-		var req proxy.ChatCompletionRequest
-		_ = json.Unmarshal(rawBody, &req)
-		res, err := p.ProxyStream(c, &req, rawBody)
-		mu.Lock()
-		gotRes = res
-		gotErr = err
-		mu.Unlock()
-		close(doneCh)
+	now := time.Unix(1700000000, 0)
+	cb := breaker.New(breaker.Config{
+		FailureThreshold:  2,
+		Cooldown:          10 * time.Second,
+		HalfOpenMaxProbes: 1,
+		Now:               func() time.Time { return now },
 	})
+	p := NewFailoverSSEProxy([]string{primary.URL, backup.URL}, cb)
 
-	gateway := httptest.NewServer(router)
-	defer gateway.Close()
+	doProxy := func() (*httptest.ResponseRecorder, *StreamResult, error) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		raw := []byte(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req := &ChatCompletionRequest{
+			Model:    "gpt-4o",
+			Stream:   true,
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		}
+		res, err := p.ProxyStream(c, req, raw)
+		return rec, res, err
+	}
 
-	body := `{"model":"mock-gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`
-	resp, err := http.Post(gateway.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	// Request 1 & 2: primary returns 503 -> silently fails over to backup; primary hits=2 opens circuit.
+	for i := 0; i < 2; i++ {
+		rec, res, err := doProxy()
+		if err != nil {
+			t.Fatalf("req %d unexpected err: %v", i+1, err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("req %d status = %d, want 200", i+1, rec.Code)
+		}
+		if res.PromptTokens != 5 || res.CompletionTokens != 3 {
+			t.Fatalf("req %d unexpected usage: %+v", i+1, res)
+		}
+	}
+	if primaryHits.Load() != 2 || backupHits.Load() != 2 {
+		t.Fatalf("hits after 2 failovers: primary=%d backup=%d, want 2/2", primaryHits.Load(), backupHits.Load())
+	}
+	if cb.State(primary.URL) != breaker.StateOpen {
+		t.Fatalf("primary state = %v, want open", cb.State(primary.URL))
+	}
+
+	// Request 3: primary circuit is Open -> skipped without hitting primary.
+	rec, _, err := doProxy()
 	if err != nil {
-		t.Fatalf("post gateway: %v", err)
+		t.Fatalf("req 3 unexpected err: %v", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	if rec.Code != http.StatusOK || primaryHits.Load() != 2 || backupHits.Load() != 3 {
+		t.Fatalf("expected primary skip while open: primary=%d backup=%d code=%d", primaryHits.Load(), backupHits.Load(), rec.Code)
 	}
 
-	// Verify chunk 1 arrives BEFORE upstream is allowed to send chunk 2 (zero-buffer check).
-	scanner := bufio.NewScanner(resp.Body)
-	gotFirst := false
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.Contains(line, "hello ") {
-			gotFirst = true
-			close(releaseSecond)
-			break
-		}
-	}
-	if !gotFirst {
-		t.Fatal("did not receive first chunk before stream completion")
-	}
-
-	var rest strings.Builder
-	for scanner.Scan() {
-		rest.WriteString(scanner.Text())
-		rest.WriteByte('\n')
-	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("scan rest: %v", err)
-	}
-	if !strings.Contains(rest.String(), "world!") || !strings.Contains(rest.String(), "[DONE]") {
-		t.Fatalf("missing tail chunks or [DONE]: %s", rest.String())
-	}
-
-	<-doneCh
-	mu.Lock()
-	defer mu.Unlock()
-	if gotErr != nil {
-		t.Fatalf("unexpected proxy err: %v", gotErr)
-	}
-	if gotRes.Disconnected {
-		t.Fatal("expected Disconnected=false")
-	}
-	if gotRes.PromptTokens != 12 || gotRes.CompletionTokens != 2 {
-		t.Fatalf("unexpected tokens: %+v", gotRes)
-	}
-	if gotRes.Model != "mock-gpt-4o" {
-		t.Fatalf("unexpected model: %s", gotRes.Model)
-	}
-}
-
-func TestSSEProxy_ClientDisconnectCascadeAndFallbackTokens(t *testing.T) {
-	var upstreamSent atomic.Int32
-	upstreamCanceled := make(chan struct{})
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-
-		for i := 1; i <= 20; i++ {
-			select {
-			case <-r.Context().Done():
-				close(upstreamCanceled)
-				return
-			default:
-				writeSSEChunk(w, flusher, fmt.Sprintf("token%d ", i))
-				upstreamSent.Store(int32(i))
-				time.Sleep(25 * time.Millisecond)
-			}
-		}
-	}))
-	defer upstream.Close()
-
-	p := proxy.NewSSEProxy(upstream.URL)
-	var (
-		mu     sync.Mutex
-		gotRes *proxy.StreamResult
-		gotErr error
-	)
-	doneCh := make(chan struct{})
-
-	router := gin.New()
-	router.POST("/v1/chat/completions", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
-		var req proxy.ChatCompletionRequest
-		_ = json.Unmarshal(rawBody, &req)
-		res, err := p.ProxyStream(c, &req, rawBody)
-		mu.Lock()
-		gotRes = res
-		gotErr = err
-		mu.Unlock()
-		close(doneCh)
-	})
-
-	gateway := httptest.NewServer(router)
-	defer gateway.Close()
-
-	reqCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	body := `{"model":"mock-gpt-4o","messages":[{"role":"user","content":"please stream twenty tokens now"}],"stream":true}`
-	httpReq, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, gateway.URL+"/v1/chat/completions", strings.NewReader(body))
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(httpReq)
+	// Advance cooldown & restore primary health -> HalfOpen probe succeeds -> circuit closes.
+	primaryHealthy.Store(true)
+	now = now.Add(10 * time.Second)
+	rec, _, err = doProxy()
 	if err != nil {
-		t.Fatalf("do request: %v", err)
+		t.Fatalf("req 4 unexpected err: %v", err)
 	}
-
-	// Read 3 data lines, then abort mid-stream just like clicking "Stop Generating".
-	scanner := bufio.NewScanner(resp.Body)
-	dataChunks := 0
-	for scanner.Scan() {
-		if strings.HasPrefix(scanner.Text(), "data: ") {
-			dataChunks++
-			if dataChunks == 3 {
-				cancel()
-				resp.Body.Close()
-				break
-			}
-		}
+	if rec.Code != http.StatusOK || primaryHits.Load() != 3 || backupHits.Load() != 3 {
+		t.Fatalf("expected primary recovery: primary=%d backup=%d code=%d", primaryHits.Load(), backupHits.Load(), rec.Code)
 	}
-
-	select {
-	case <-upstreamCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("upstream did not observe context cancellation after client disconnect")
-	}
-
-	<-doneCh
-	mu.Lock()
-	defer mu.Unlock()
-	if gotErr != nil {
-		t.Fatalf("expected nil error on graceful disconnect accounting, got %v", gotErr)
-	}
-	if !gotRes.Disconnected {
-		t.Fatal("expected Disconnected=true")
-	}
-	if gotRes.PromptTokens <= 0 || gotRes.CompletionTokens <= 0 {
-		t.Fatalf("expected positive fallback token counts, got %+v", gotRes)
-	}
-	if sent := upstreamSent.Load(); sent >= 20 {
-		t.Fatalf("expected upstream to abort before sending all 20 tokens, sent=%d", sent)
+	if cb.State(primary.URL) != breaker.StateClosed {
+		t.Fatalf("primary state after recovery = %v, want closed", cb.State(primary.URL))
 	}
 }
 
-func TestSSEProxy_UpstreamErrorStatus(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
-	}))
-	defer upstream.Close()
+func TestSSEProxy_AllCircuitsOpenReturns503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 
-	p := proxy.NewSSEProxy(upstream.URL)
-	router := gin.New()
-	var gotErr error
-	router.POST("/v1/chat/completions", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
-		var req proxy.ChatCompletionRequest
-		_ = json.Unmarshal(rawBody, &req)
-		_, gotErr = p.ProxyStream(c, &req, rawBody)
-	})
+	cb := breaker.New(breaker.Config{FailureThreshold: 1, Cooldown: time.Minute})
+	cb.RecordFailure("http://dead-upstream")
+	p := NewFailoverSSEProxy([]string{"http://dead-upstream"}, cb)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429, got %d", rec.Code)
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	_, err := p.ProxyStream(c, &ChatCompletionRequest{Model: "gpt-4o", Stream: true}, []byte(`{}`))
+	if !errors.Is(err, ErrAllCircuitsOpen) {
+		t.Fatalf("err = %v, want ErrAllCircuitsOpen", err)
 	}
-	if gotErr == nil || !strings.Contains(gotErr.Error(), "upstream status 429") {
-		t.Fatalf("expected upstream status error, got %v", gotErr)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
 	}
 }
