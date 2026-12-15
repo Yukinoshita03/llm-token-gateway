@@ -29,7 +29,7 @@ docker compose up -d
 # Run unit tests with race detector
 go test -race ./...
 
-# Start gateway (uses MYSQL_DSN / GATEWAY_ADDR env vars)
+# Start gateway (uses MYSQL_DSN / GATEWAY_ADDR / UPSTREAM_URL or UPSTREAM_URLS / PPROF_ADDR env vars)
 go run ./cmd/gateway
 ```
 
@@ -38,5 +38,13 @@ go run ./cmd/gateway
 - [x] **Day 1**: 2-table schema, Docker Compose, Gin middleware chain + control plane, GORM pool & zero-value safe repo, graceful shutdown
 - [x] **Day 2**: Local Mock SSE upstream + zero-buffer `net/http` streaming proxy + client disconnect token tracking
 - [x] **Day 3**: Redis Lua dual-dimension RPM/TPM limiter + quota pre-freeze & exact settle/refund
-- [ ] **Day 4**: Bounded `channel` async ledger batch writer + upstream circuit breaker failover
-- [ ] **Day 5**: Concurrency `-race` stress tests, benchmark (QPS / TTFT overhead), and `pprof` profiling
+- [x] **Day 4**: Bounded `channel` async ledger batch writer + upstream circuit breaker failover
+- [x] **Day 5**: Concurrency stress tests, benchmark (QPS / TTFT overhead), and `pprof` profiling
+
+## Benchmarks (Mock SSE Loopback, Apple M1 Pro)
+
+Measured with `go test -run=^$ -bench='BenchmarkGateway_' -benchmem -benchtime=2s ./internal/handler/...` (in-memory quota/ledger stubs):
+
+- **End-to-End SSE Throughput**: `10130 req/s` (`98712 ns/op`, `88358 B/op`, `318 allocs/op`)
+- **TTFT Overhead**: `78534 ns` (~0.079 ms) (`71364 ns` direct vs `149898 ns` via gateway)
+- **Concurrency Stress (`TestChatHandler_ConcurrencyStress`)**: 200 concurrent requests with ~30% mid-stream client disconnects, zero negative balance, 100% ledger reconciliation
